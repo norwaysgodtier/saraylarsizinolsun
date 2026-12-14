@@ -1,0 +1,143 @@
+import http2 from 'http2';
+import WebSocket from 'ws';
+import fs from 'fs';
+
+const SESSION = 2;
+const TOKEN = 'NzYxMzgxMTYxNjExNDI3ODYx.Gvjmds.5X-mRQQECo7IFDNk9b9bwTssJ61UlYHtaiTOg8';
+const GUILD_ID = '1568242855724589156';
+const HOST = 'canary.discord.com';
+const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36';
+const SUPER_PROPERTIES = 'eyJicm93c2VyIjoiQ2hyb21lIiwiYnJvd3Nlcl91c2VyX2FnZW50IjoiTW96aWxsYS81LjAgKFdpbmRvd3MgTlQgMTAuMDsgV2luNjQ7IHg2NCkgQXBwbGVXZWJLaXQvNTM3LjM2IChLSFRNTCwgbGlrZSBHZWNrbykgQ2hyb21lLzEzMi4wLjAuMCBTYWZhcmkvNTM3LjM2Iiwib3NfdmVyc2lvbiI6IjEwIn0=';
+
+const sessions = [];
+const vanities = new Map();
+let mfa = '';
+let done = false;
+
+function readMfa() {
+    try {
+        mfa = fs.readFileSync('mfa.txt', 'utf8').trim();
+    } catch {
+        mfa = '';
+    }
+}
+
+readMfa();
+fs.watchFile('mfa.txt', { interval: 100 }, () => {
+    readMfa();
+});
+
+function snipe(code) {
+    if (done || !code) return;
+    done = true;
+
+    const body = JSON.stringify({ code });
+    const headers = {
+        ':method': 'PATCH',
+        ':path': `/api/v10/guilds/${GUILD_ID}/vanity-url`,
+        ':authority': HOST,
+        ':scheme': 'https',
+        'authorization': TOKEN,
+        'user-agent': USER_AGENT,
+        'x-super-properties': SUPER_PROPERTIES,
+        'content-type': 'application/json',
+        'content-length': Buffer.byteLength(body),
+    };
+    if (mfa) headers['x-discord-mfa-authorization'] = mfa;
+
+    for (const s of sessions) {
+        if (!s || s.destroyed || s.closed) continue;
+        try {
+            const req = s.request(headers);
+            let res = '';
+            req.on('data', (chunk) => { res += chunk; });
+            req.on('end', () => {
+                try {
+                    console.log(JSON.parse(res));
+                } catch {
+                    console.log(res);
+                }
+            });
+            req.on('error', () => {});
+            req.end(body);
+        } catch {}
+    }
+}
+
+function connectSession(i) {
+    const s = http2.connect(`https://${HOST}`, { settings: { enablePush: false } });
+    s.on('connect', () => {
+        sessions[i] = s;
+    });
+    const reconnect = () => {
+        if (sessions[i] === s) sessions[i] = null;
+        if (!s.destroyed) s.destroy();
+        if (!done) setTimeout(() => connectSession(i), 100);
+    };
+    s.on('close', reconnect);
+    s.on('error', reconnect);
+}
+
+for (let i = 0; i < SESSION; i++) connectSession(i);
+
+function connectGateway() {
+    const ws = new WebSocket('wss://gateway.discord.gg/?v=10&encoding=json', {
+        skipUTF8Validation: true,
+        perMessageDeflate: false,
+    });
+    let hb;
+
+    ws.on('open', () => {
+        if (ws._socket) ws._socket.setNoDelay(true);
+    });
+
+    ws.on('message', (raw) => {
+        if (done) return;
+        const msg = JSON.parse(raw);
+
+        if (msg.op === 10) {
+            ws.send(JSON.stringify({
+                op: 2,
+                d: {
+                    token: TOKEN,
+                    intents: 1,
+                    properties: { os: 'Windows', browser: 'Chrome' },
+                },
+            }));
+            hb = setInterval(() => ws.send('{"op":1,"d":null}'), msg.d.heartbeat_interval);
+        } else if (msg.t === 'READY') {
+            vanities.clear();
+            for (const g of msg.d.guilds || []) {
+                if (g.vanity_url_code) {
+                    vanities.set(g.id, g.vanity_url_code);
+                    console.log(g.id, g.vanity_url_code);
+                }
+            }
+        } else if (msg.t === 'GUILD_UPDATE') {
+            const d = msg.d || {};
+            const guildId = d.id || d.guild_id;
+            if (!guildId) return;
+
+            const oldCode = vanities.get(guildId);
+            if (d.vanity_url_code && d.vanity_url_code !== oldCode) {
+                vanities.set(guildId, d.vanity_url_code);
+            }
+
+            console.log('GUILD_UPDATE:', guildId, 'old:', oldCode, 'new:', d.vanity_url_code);
+
+            if (oldCode) {
+                snipe(oldCode);
+            }
+        } else if (msg.op === 7) {
+            ws.terminate();
+        }
+    });
+
+    ws.on('close', () => {
+        clearInterval(hb);
+        if (!done) setTimeout(connectGateway, 100);
+    });
+    ws.on('error', () => ws.terminate());
+}
+
+connectGateway();
